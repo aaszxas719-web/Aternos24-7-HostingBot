@@ -7,8 +7,8 @@
   },
   "server": {
     "ip": "opsyh.aternos.me",
-    "port": 44735,
-    "version": "",
+    "port": 17560,
+    "version": "1.21.1",
     "try-creative": false
   },
   "position": {
