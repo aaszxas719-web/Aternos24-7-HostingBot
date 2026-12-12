@@ -420,12 +420,14 @@ function getReconnectDelay() {
     return throttleDelay;
   }
 
-  // FIX: read auto-reconnect-delay from settings as base delay
-  const baseDelay = config.utils['auto-reconnect-delay'] || 3000;
-  const maxDelay = config.utils['max-reconnect-delay'] || 30000;
+  // Flat rejoin: every disconnect retries after auto-reconnect-delay (default 10s).
+  // With base == max the retry interval stays at ~10s, so the bot joins the
+  // moment the Aternos server finishes starting, instead of backing off to 2 min.
+  const baseDelay = Number(config.utils['auto-reconnect-delay']) || 10000;
+  const maxDelay = Number(config.utils['max-reconnect-delay']) || baseDelay;
   const delay = Math.min(baseDelay * Math.pow(2, botState.reconnectAttempts), maxDelay);
-  const jitter = Math.floor(Math.random() * 2000);
-  return delay + jitter;
+  // Exactly auto-reconnect-delay (10s) — a single bot needs no jitter.
+  return delay;
 }
 
 function createBot() {
@@ -461,6 +463,9 @@ function createBot() {
       port: config.server.port,
       version: botVersion,
       hideErrors: false,
+      // Respawn is handled by us so the bot comes back exactly 10s after dying
+      // (see the 'death' handler below). If respawn is refused it rejoins fresh.
+      respawn: false,
       checkTimeoutInterval: 600000
     });
 
@@ -526,6 +531,39 @@ function createBot() {
       });
     });
 
+    // ---------- DEATH -> COME BACK AFTER 10s ----------
+    // respawn:false means the bot stays down until we revive it. 10s after a
+    // death it respawns; if the server still says it is dead (or connection is
+    // gone) it leaves and rejoins the server through the normal reconnect path.
+    let deathTimer = null;
+    bot.on('death', () => {
+      console.log('[Bot] Died - coming back in 10s');
+      botState.deaths = (botState.deaths || 0) + 1;
+      if (deathTimer) clearTimeout(deathTimer);
+      deathTimer = setTimeout(() => {
+        deathTimer = null;
+        if (!bot) {
+          console.log('[Bot] Death timer fired but bot instance is gone - reconnect path handles it');
+          return;
+        }
+        console.log('[Bot] 10s over - respawning now');
+        try {
+          bot.respawn();
+        } catch (e) {
+          console.log(`[Bot] respawn() failed: ${e.message} - rejoining server`);
+          try { bot.end('death-rejoin'); } catch (_) { /* ignore */ }
+          return;
+        }
+        // Safety net: if we are still dead 10s after respawn, force a fresh join
+        setTimeout(() => {
+          if (bot && bot.health === 0) {
+            console.log('[Bot] Still dead after respawn - forcing fresh join');
+            try { bot.end('death-rejoin'); } catch (_) { /* ignore */ }
+          }
+        }, 10000);
+      }, 10000);
+    });
+
     // FIX: 'kicked' fires before 'end'. Remove the scheduleReconnect from 'kicked'
     // so that 'end' is the single source of reconnect truth, preventing double-trigger.
     bot.on('kicked', (reason) => {
@@ -567,7 +605,9 @@ function createBot() {
       const msg = err.message || '';
       console.log(`[Bot] Error: ${msg}`);
       botState.errors.push({ type: 'error', message: msg, time: Date.now() });
-      // Don't reconnect on error - let 'end' event handle it
+      // Server restarting / Aternos offline gives ECONNREFUSED before any spawn.
+      // 'end' is not guaranteed in that case, so keep the 10s retry loop alive.
+      if (!botState.connected) scheduleReconnect();
     });
 
   } catch (err) {
