@@ -12,7 +12,10 @@ const https = require('https');
 // EXPRESS SERVER - Keep Render/Aternos alive
 // ============================================================
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT ?? 5000);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new RangeError('PORT must be an integer from 1 to 65535');
+}
 
 // Bot state tracking
 let botState = {
@@ -255,7 +258,7 @@ app.get('/', (req, res) => {
 });
 app.get('/tutorial', (req, res) => {
   res.send(`
-  < html >
+  <html>
       <head>
         <title>${config.name} - Setup Guide</title>
         <style>
@@ -300,7 +303,7 @@ app.get('/tutorial', (req, res) => {
         </div>
         <p style="text-align: center; margin-top: 40px; color: #64748b;">AFK Bot Dashboard</p>
       </body>
-    </html >
+    </html>
   `);
 });
 
@@ -317,18 +320,13 @@ app.get('/health', (req, res) => {
 
 app.get('/ping', (req, res) => res.send('pong'));
 
-// FIX: handle port conflict gracefully - try next port if taken
+// A hosting provider expects the exact assigned PORT, not a fallback.
 const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[Server] HTTP server started on port ${server.address().port} `);
+  console.log(`[Server] HTTP server started on port ${server.address().port}`);
 });
 server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    const fallbackPort = PORT + 1;
-    console.log(`[Server] Port ${PORT} in use - trying port ${fallbackPort} `);
-    server.listen(fallbackPort, '0.0.0.0');
-  } else {
-    console.log(`[Server] HTTP server error: ${err.message} `);
-  }
+  console.error(`[Server] HTTP server error on port ${PORT}: ${err.message}`);
+  process.exit(1);
 });
 
 // FIX: only one definition of formatUptime
@@ -1151,13 +1149,33 @@ process.on('unhandledRejection', (reason) => {
   botState.errors.push({ type: 'rejection', message: String(reason), time: Date.now() });
 });
 
-process.on('SIGTERM', () => {
-  console.log('[System] SIGTERM received — ignoring, bot will stay alive.');
-});
-
-process.on('SIGINT', () => {
-  console.log('[System] SIGINT received — ignoring, bot will stay alive.');
-});
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[System] ${signal} received; shutting down.`);
+  clearBotTimeouts();
+  clearAllIntervals();
+  botState.connected = false;
+  if (bot) {
+    try {
+      bot.removeAllListeners();
+      bot.end();
+    } catch (err) {
+      console.error('[Shutdown] Bot cleanup failed:', err.message);
+    }
+    bot = null;
+  }
+  rl.close();
+  const deadline = setTimeout(() => process.exit(0), 5000);
+  deadline.unref();
+  server.close(() => {
+    clearTimeout(deadline);
+    process.exit(0);
+  });
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 // ============================================================
 // START THE BOT
